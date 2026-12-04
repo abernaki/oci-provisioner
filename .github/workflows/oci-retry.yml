@@ -5,10 +5,20 @@ on:
     - cron: '* * * * *'  # every minute
   workflow_dispatch:      # manual trigger too
 
+# One run at a time, so two runs cannot both create an instance.
+concurrency:
+  group: oci-retry
+
+permissions:
+  contents: read
+  actions: write   # to disable this workflow once the instance exists
+
 jobs:
   provision:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - name: Install OCI CLI
         run: |
           curl -L https://raw.githubusercontent.com/oracle/oci-cli/master/scripts/install/install.sh | \
@@ -34,37 +44,13 @@ jobs:
           echo "${{ secrets.SSH_PUBLIC_KEY }}" > ~/.ssh/id_rsa.pub
 
       - name: Try all ADs
-        run: |
-          set +e
-          ADS=(
-            "dleJ:US-CHICAGO-1-AD-1"
-            "dleJ:US-CHICAGO-1-AD-2"
-            "dleJ:US-CHICAGO-1-AD-3"
-          )
+        id: launch
+        env:
+          OCI_COMPARTMENT: ${{ secrets.OCI_CLI_TENANCY }}
+        run: python3 scripts/launch.py
 
-          for AD in "${ADS[@]}"; do
-            echo "Trying $AD..."
-            RESULT=$(~/bin/oci compute instance launch \
-              --availability-domain "$AD" \
-              --compartment-id "${{ secrets.OCI_CLI_TENANCY }}" \
-              --shape VM.Standard.A1.Flex \
-              --shape-config '{"ocpus":1,"memoryInGBs":4}' \
-              --image-id "ocid1.image.oc1.us-chicago-1.aaaaaaaaqzxgc5f4hbxsoi4mhogsodroy5wgnvxcpuwpt77gt4wl3a3x6m2q" \
-              --subnet-id "ocid1.subnet.oc1.us-chicago-1.aaaaaaaa4a6iqjv6wdsspaud4nnck42vhlgl2gkpx773sihln3xsk4e3p7ia" \
-              --ssh-authorized-keys-file ~/.ssh/id_rsa.pub \
-              --display-name "free-a1" \
-              --assign-public-ip true 2>&1)
-
-              echo "RESULT: $RESULT"
-
-            if echo "$RESULT" | grep -q 'PROVISIONING\|"id".*ocid'; then
-              echo "SUCCESS in $AD"
-              echo "$RESULT"
-              exit 0
-            fi
-            echo "No capacity in $AD"
-            sleep 30
-          done
-
-          echo "No capacity found this run — will retry next minute"
-          exit 0
+      - name: Disable this workflow once the instance exists
+        if: steps.launch.outputs.result != 'no-capacity'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow disable oci-retry.yml
