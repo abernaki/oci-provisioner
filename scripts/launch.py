@@ -1,4 +1,4 @@
-"""Try to launch the free A1 instance once per availability domain.
+"""Try to launch the free A1 instance, up to 3 spaced attempts per availability domain.
 
 Exit 0: launched, already exists, or Oracle has no capacity / is rate limiting.
 Exit 1: any other error. This repository is public: raw CLI output is never printed.
@@ -12,6 +12,8 @@ import time
 
 NAME = "free-a1"
 ADS = ["dleJ:US-CHICAGO-1-AD-1", "dleJ:US-CHICAGO-1-AD-2", "dleJ:US-CHICAGO-1-AD-3"]
+ATTEMPTS = 3  # launch requests per availability domain
+PAUSE = 30  # seconds after each refused request
 IMAGE = "ocid1.image.oc1.us-chicago-1.aaaaaaaaqzxgc5f4hbxsoi4mhogsodroy5wgnvxcpuwpt77gt4wl3a3x6m2q"
 SUBNET = "ocid1.subnet.oc1.us-chicago-1.aaaaaaaa4a6iqjv6wdsspaud4nnck42vhlgl2gkpx773sihln3xsk4e3p7ia"
 
@@ -53,28 +55,29 @@ def main(compartment, ssh_key_file, oci=run, sleep=time.sleep):
         print(f"{NAME} already exists, nothing to do")
         return "exists"
     for ad in ADS:
-        print(f"Trying {ad}")
-        code, _, err = oci([
-            "--max-retries", "3",
-            "compute", "instance", "launch",
-            "--availability-domain", ad,
-            "--compartment-id", compartment,
-            "--shape", "VM.Standard.A1.Flex",
-            "--shape-config", '{"ocpus":1,"memoryInGBs":4}',
-            "--image-id", IMAGE,
-            "--subnet-id", SUBNET,
-            "--ssh-authorized-keys-file", ssh_key_file,
-            "--display-name", NAME,
-            "--assign-public-ip", "true",
-        ])
-        if code == 0:
-            print(f"Launched in {ad}")
-            return "launched"
-        retryable, summary = describe(err)
-        if not retryable:
-            raise SystemExit(f"Launch failed in {ad}: {summary}")
-        print(f"Not launched: {summary}")
-        sleep(30)
+        for attempt in range(1, ATTEMPTS + 1):
+            print(f"Trying {ad} (attempt {attempt} of {ATTEMPTS})")
+            code, _, err = oci([
+                "--no-retry",
+                "compute", "instance", "launch",
+                "--availability-domain", ad,
+                "--compartment-id", compartment,
+                "--shape", "VM.Standard.A1.Flex",
+                "--shape-config", '{"ocpus":1,"memoryInGBs":4}',
+                "--image-id", IMAGE,
+                "--subnet-id", SUBNET,
+                "--ssh-authorized-keys-file", ssh_key_file,
+                "--display-name", NAME,
+                "--assign-public-ip", "true",
+            ])
+            if code == 0:
+                print(f"Launched in {ad}")
+                return "launched"
+            retryable, summary = describe(err)
+            if not retryable:
+                raise SystemExit(f"Launch failed in {ad}: {summary}")
+            print(f"Not launched: {summary}")
+            sleep(PAUSE)
     return "no-capacity"
 
 
