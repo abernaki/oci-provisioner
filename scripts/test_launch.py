@@ -48,6 +48,18 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(pauses, [30] * 9)
         self.assertTrue(all(a[0] == "--no-retry" for a in sent[1:]))
 
+    def test_domains_alternate(self):
+        full = (1, "", service_error(500, "InternalError", "Out of host capacity."))
+        tried = []
+
+        def oci(args):
+            if "list" in args:
+                return (0, "", "")
+            tried.append(args[args.index("--availability-domain") + 1])
+            return full
+        go(oci)
+        self.assertEqual(tried, launch.ADS * 3)
+
     def test_other_errors_fail_without_printing_ocids(self):
         bad = (1, "", service_error(404, "NotAuthorizedOrNotFound", f"no access to {OCID}"))
         oci, _ = fake(launches=[bad])
