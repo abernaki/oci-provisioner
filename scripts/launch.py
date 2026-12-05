@@ -55,6 +55,7 @@ def main(compartment, ssh_key_file, oci=run, sleep=time.sleep):
     for ad in ADS:
         print(f"Trying {ad}")
         code, _, err = oci([
+            "--max-retries", "3",
             "compute", "instance", "launch",
             "--availability-domain", ad,
             "--compartment-id", compartment,
