@@ -32,9 +32,21 @@ def go(oci):
 class LaunchTest(unittest.TestCase):
     def test_no_capacity_everywhere_is_not_a_failure(self):
         full = (1, "", service_error(500, "InternalError", "Out of host capacity."))
-        oci, calls = fake(launches=[full] * 3)
+        oci, calls = fake(launches=[full] * 9)
         self.assertEqual(go(oci)[0], "no-capacity")
-        self.assertEqual(calls, ["list"] + ["launch"] * 3)
+        self.assertEqual(calls, ["list"] + ["launch"] * 9)
+
+    def test_attempts_are_spaced_and_the_cli_does_not_retry(self):
+        limited = (1, "", service_error(429, "TooManyRequests", "Too many requests"))
+        sent, pauses = [], []
+
+        def oci(args):
+            sent.append(args)
+            return (0, "", "") if "list" in args else limited
+        with contextlib.redirect_stdout(io.StringIO()):
+            launch.main(OCID, "key.pub", oci=oci, sleep=pauses.append)
+        self.assertEqual(pauses, [30] * 9)
+        self.assertTrue(all(a[0] == "--no-retry" for a in sent[1:]))
 
     def test_other_errors_fail_without_printing_ocids(self):
         bad = (1, "", service_error(404, "NotAuthorizedOrNotFound", f"no access to {OCID}"))
