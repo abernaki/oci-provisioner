@@ -16,8 +16,9 @@ def fake(listing=(0, "", ""), launches=()):
     calls, queue = [], list(launches)
 
     def oci(args):
-        calls.append(args[2])
-        return listing if args[2] == "list" else queue.pop(0)
+        verb = args[args.index("instance") + 1]
+        calls.append(verb)
+        return listing if verb == "list" else queue.pop(0)
     return oci, calls
 
 
