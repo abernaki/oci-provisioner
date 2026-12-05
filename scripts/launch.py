@@ -54,8 +54,9 @@ def main(compartment, ssh_key_file, oci=run, sleep=time.sleep):
     if instance_exists(compartment, oci):
         print(f"{NAME} already exists, nothing to do")
         return "exists"
-    for ad in ADS:
-        for attempt in range(1, ATTEMPTS + 1):
+    # rounds on the outside: a repeat request to the same domain 30 s later was answered 429
+    for attempt in range(1, ATTEMPTS + 1):
+        for ad in ADS:
             print(f"Trying {ad} (attempt {attempt} of {ATTEMPTS})")
             code, _, err = oci([
                 "--no-retry",
