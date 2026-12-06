@@ -4,17 +4,36 @@ on:
   schedule:
     - cron: '* * * * *'  # every minute
   workflow_dispatch:      # manual trigger too
+    inputs:
+      notify_test:
+        description: Only send a test notification
+        type: boolean
+        default: false
 
 # One run at a time, so two runs cannot both create an instance.
+# A notification test has its own group, so a queued dispatch cannot cancel it.
 concurrency:
-  group: oci-retry
+  group: ${{ inputs.notify_test && 'notify-test' || 'oci-retry' }}
 
 permissions:
   contents: read
   actions: write   # to disable this workflow once the instance exists
+  issues: write    # to notify the owner
 
 jobs:
+  notify-test:
+    if: inputs.notify_test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Send a test notification
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/notify.sh "free-a1 notification test" "Test only, nothing was created. Close this issue."
+
   provision:
+    if: ${{ !inputs.notify_test }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -54,3 +73,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow disable oci-retry.yml
+
+      - name: Notify the owner
+        # still runs if disabling failed
+        if: always() && (steps.launch.outputs.result == 'launched' || steps.launch.outputs.result == 'exists')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/notify.sh "free-a1 was created" "free-a1 exists. Check the run to see that the workflow was disabled."
