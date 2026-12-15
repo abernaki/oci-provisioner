@@ -1,6 +1,7 @@
-"""Try to launch the free A1 instance, up to 3 spaced attempts per availability domain.
+"""Try to launch the two free A1 instances, each in its own availability domain, up to 3 spaced attempts each.
 
-Exit 0: launched, already exists, or Oracle has no capacity / is rate limiting.
+Each instance is pinned to one domain: the tenancy's compute quota allows A1 only there.
+Exit 0: launched, already exists, partly launched, or Oracle has no capacity / is rate limiting.
 Exit 1: any other error. This repository is public: raw CLI output is never printed.
 """
 import json
@@ -10,9 +11,10 @@ import subprocess
 import sys
 import time
 
-NAME = "free-a1"
-ADS = ["dleJ:US-CHICAGO-1-AD-1", "dleJ:US-CHICAGO-1-AD-2", "dleJ:US-CHICAGO-1-AD-3"]
-ATTEMPTS = 3  # launch requests per availability domain
+VMS = [("free-a1", "dleJ:US-CHICAGO-1-AD-1"), ("free-a2", "dleJ:US-CHICAGO-1-AD-2")]
+ADS = [ad for _, ad in VMS]
+SHAPE_CONFIG = '{"ocpus":1,"memoryInGBs":6}'  # two of these are the Always Free 2 OCPU / 12 GB
+ATTEMPTS = 3  # launch requests per instance
 PAUSE = 30  # seconds after each refused request
 IMAGE = "ocid1.image.oc1.us-chicago-1.aaaaaaaaqzxgc5f4hbxsoi4mhogsodroy5wgnvxcpuwpt77gt4wl3a3x6m2q"
 SUBNET = "ocid1.subnet.oc1.us-chicago-1.aaaaaaaa4a6iqjv6wdsspaud4nnck42vhlgl2gkpx773sihln3xsk4e3p7ia"
@@ -39,9 +41,9 @@ def describe(stderr):
     return False, kind.group(0) if kind else "unrecognised CLI error"
 
 
-def instance_exists(compartment, oci):
+def instance_exists(compartment, oci, name):
     code, out, err = oci(["compute", "instance", "list", "--compartment-id", compartment,
-                          "--display-name", NAME, "--all"])
+                          "--display-name", name, "--all"])
     if code != 0:
         raise SystemExit(f"Could not list instances: {describe(err)[1]}")
     # The CLI prints nothing at all for an empty list.
@@ -50,36 +52,43 @@ def instance_exists(compartment, oci):
 
 
 def main(compartment, ssh_key_file, oci=run, sleep=time.sleep):
-    """Return "exists", "launched" or "no-capacity"; exit non-zero on any other error."""
-    if instance_exists(compartment, oci):
-        print(f"{NAME} already exists, nothing to do")
+    """Return "exists" (both already there), "launched" (both there after this run), "partial" (this run
+    launched one, the other is still missing) or "no-capacity"; exit non-zero on any other error."""
+    missing = [(name, ad) for name, ad in VMS if not instance_exists(compartment, oci, name)]
+    if not missing:
+        print("Both instances already exist, nothing to do")
         return "exists"
+    created = 0
     # rounds on the outside: a repeat request to the same domain 30 s later was answered 429
     for attempt in range(1, ATTEMPTS + 1):
-        for ad in ADS:
-            print(f"Trying {ad} (attempt {attempt} of {ATTEMPTS})")
+        for name, ad in list(missing):
+            print(f"Trying {name} in {ad} (attempt {attempt} of {ATTEMPTS})")
             code, _, err = oci([
                 "--no-retry",
                 "compute", "instance", "launch",
                 "--availability-domain", ad,
                 "--compartment-id", compartment,
                 "--shape", "VM.Standard.A1.Flex",
-                "--shape-config", '{"ocpus":1,"memoryInGBs":4}',
+                "--shape-config", SHAPE_CONFIG,
                 "--image-id", IMAGE,
                 "--subnet-id", SUBNET,
                 "--ssh-authorized-keys-file", ssh_key_file,
-                "--display-name", NAME,
+                "--display-name", name,
                 "--assign-public-ip", "true",
             ])
             if code == 0:
-                print(f"Launched in {ad}")
-                return "launched"
+                print(f"Launched {name} in {ad}")
+                missing.remove((name, ad))
+                created += 1
+                if not missing:
+                    return "launched"
+                continue
             retryable, summary = describe(err)
             if not retryable:
                 raise SystemExit(f"Launch failed in {ad}: {summary}")
             print(f"Not launched: {summary}")
             sleep(PAUSE)
-    return "no-capacity"
+    return "partial" if created else "no-capacity"
 
 
 if __name__ == "__main__":

@@ -6,19 +6,29 @@ import unittest
 import launch
 
 OCID = "ocid1.tenancy.oc1..secretpart"
+FULL = (1, "", "ServiceError:\n" + json.dumps(
+    {"status": 500, "code": "InternalError", "message": "Out of host capacity."}))
+RUNNING = (0, json.dumps({"data": [{"lifecycle-state": "RUNNING"}]}), "")
+OK = (0, json.dumps({"data": {"id": OCID}}), "")
+NONE = (0, "", "")
 
 
 def service_error(status, code, message):
     return "ServiceError:\n" + json.dumps({"status": status, "code": code, "message": message})
 
 
-def fake(listing=(0, "", ""), launches=()):
+def fake(existing=(), launches=(), listing=None):
+    """existing: display names that already have an instance; launches: queued launch results."""
     calls, queue = [], list(launches)
 
     def oci(args):
         verb = args[args.index("instance") + 1]
         calls.append(verb)
-        return listing if verb == "list" else queue.pop(0)
+        if verb == "list":
+            if listing is not None:
+                return listing
+            return RUNNING if args[args.index("--display-name") + 1] in existing else NONE
+        return queue.pop(0)
     return oci, calls
 
 
@@ -31,10 +41,9 @@ def go(oci):
 
 class LaunchTest(unittest.TestCase):
     def test_no_capacity_everywhere_is_not_a_failure(self):
-        full = (1, "", service_error(500, "InternalError", "Out of host capacity."))
-        oci, calls = fake(launches=[full] * 9)
+        oci, calls = fake(launches=[FULL] * 6)
         self.assertEqual(go(oci)[0], "no-capacity")
-        self.assertEqual(calls, ["list"] + ["launch"] * 9)
+        self.assertEqual(calls, ["list"] * 2 + ["launch"] * 6)
 
     def test_attempts_are_spaced_and_the_cli_does_not_retry(self):
         limited = (1, "", service_error(429, "TooManyRequests", "Too many requests"))
@@ -42,23 +51,36 @@ class LaunchTest(unittest.TestCase):
 
         def oci(args):
             sent.append(args)
-            return (0, "", "") if "list" in args else limited
+            return NONE if "list" in args else limited
         with contextlib.redirect_stdout(io.StringIO()):
             launch.main(OCID, "key.pub", oci=oci, sleep=pauses.append)
-        self.assertEqual(pauses, [30] * 9)
-        self.assertTrue(all(a[0] == "--no-retry" for a in sent[1:]))
+        self.assertEqual(pauses, [30] * 6)
+        self.assertTrue(all(a[0] == "--no-retry" for a in sent[2:]))
 
-    def test_domains_alternate(self):
-        full = (1, "", service_error(500, "InternalError", "Out of host capacity."))
-        tried = []
+    def test_each_instance_stays_in_its_own_domain_and_alternates(self):
+        launched = []
 
         def oci(args):
             if "list" in args:
-                return (0, "", "")
-            tried.append(args[args.index("--availability-domain") + 1])
-            return full
+                return NONE
+            launched.append((args[args.index("--display-name") + 1],
+                             args[args.index("--availability-domain") + 1]))
+            return FULL
         go(oci)
-        self.assertEqual(tried, launch.ADS * 3)
+        self.assertEqual(launched, launch.VMS * 3)
+        self.assertEqual([ad for _, ad in launch.VMS],
+                         ["dleJ:US-CHICAGO-1-AD-1", "dleJ:US-CHICAGO-1-AD-2"])
+
+    def test_every_launch_asks_for_one_ocpu_and_six_gb(self):
+        sent = []
+
+        def oci(args):
+            sent.append(args)
+            return NONE if "list" in args else FULL
+        with contextlib.redirect_stdout(io.StringIO()):
+            launch.main(OCID, "key.pub", oci=oci, sleep=lambda s: None)
+        for a in sent[2:]:
+            self.assertEqual(json.loads(a[a.index("--shape-config") + 1]), {"ocpus": 1, "memoryInGBs": 6})
 
     def test_other_errors_fail_without_printing_ocids(self):
         bad = (1, "", service_error(404, "NotAuthorizedOrNotFound", f"no access to {OCID}"))
@@ -68,22 +90,44 @@ class LaunchTest(unittest.TestCase):
         self.assertIn("NotAuthorizedOrNotFound", str(e.exception))
         self.assertNotIn("secretpart", str(e.exception))
 
+    def test_quota_refusal_is_a_failure_not_a_retry(self):
+        quota = (1, "", service_error(400, "QuotaExceeded", "quota exceeded"))
+        oci, _ = fake(launches=[quota])
+        with self.assertRaises(SystemExit):
+            go(oci)
+
     def test_internal_error_that_is_not_capacity_fails(self):
         oci, _ = fake(launches=[(1, "", service_error(500, "InternalError", "boom"))])
         with self.assertRaises(SystemExit):
             go(oci)
 
-    def test_success_does_not_print_cli_output(self):
-        oci, _ = fake(launches=[(0, json.dumps({"data": {"id": OCID}}), "")])
+    def test_both_launched_in_one_run(self):
+        oci, calls = fake(launches=[OK, OK])
         result, out = go(oci)
         self.assertEqual(result, "launched")
         self.assertNotIn("secretpart", out)
+        self.assertEqual(calls, ["list", "list", "launch", "launch"])
 
-    def test_existing_instance_blocks_a_second_launch(self):
-        listing = (0, json.dumps({"data": [{"lifecycle-state": "RUNNING"}]}), "")
-        oci, calls = fake(listing=listing)
+    def test_one_launched_and_the_other_still_missing_is_partial(self):
+        oci, _ = fake(launches=[OK] + [FULL] * 5)
+        self.assertEqual(go(oci)[0], "partial")
+
+    def test_only_the_missing_instance_is_launched(self):
+        launched = []
+
+        def oci(args):
+            if "list" in args:
+                return RUNNING if args[args.index("--display-name") + 1] == "free-a1" else NONE
+            launched.append(args[args.index("--display-name") + 1])
+            return OK
+        result, _ = go(oci)
+        self.assertEqual(result, "launched")
+        self.assertEqual(launched, ["free-a2"])
+
+    def test_existing_instances_block_any_launch(self):
+        oci, calls = fake(listing=RUNNING)
         self.assertEqual(go(oci)[0], "exists")
-        self.assertEqual(calls, ["list"])
+        self.assertEqual(calls, ["list", "list"])
 
     def test_failed_listing_fails_before_launching(self):
         oci, calls = fake(listing=(1, "", "ConfigFileNotFound: nope"))

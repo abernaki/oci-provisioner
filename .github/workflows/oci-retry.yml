@@ -30,7 +30,7 @@ jobs:
       - name: Send a test notification
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sh scripts/notify.sh "free-a1 notification test" "Test only, nothing was created. Close this issue."
+        run: sh scripts/notify.sh "free-a1 and free-a2 notification test" "Test only, nothing was created. Close this issue."
 
   provision:
     if: ${{ !inputs.notify_test }}
@@ -68,8 +68,9 @@ jobs:
           OCI_COMPARTMENT: ${{ secrets.OCI_CLI_TENANCY }}
         run: python3 scripts/launch.py
 
-      - name: Disable this workflow once the instance exists
-        if: steps.launch.outputs.result != 'no-capacity'
+      # 'partial' means one instance was created and the other is still being retried: keep running.
+      - name: Disable this workflow once both instances exist
+        if: steps.launch.outputs.result == 'launched' || steps.launch.outputs.result == 'exists'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow disable oci-retry.yml
@@ -79,4 +80,10 @@ jobs:
         if: always() && (steps.launch.outputs.result == 'launched' || steps.launch.outputs.result == 'exists')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sh scripts/notify.sh "free-a1 was created" "free-a1 exists. Check the run to see that the workflow was disabled."
+        run: sh scripts/notify.sh "free-a1 and free-a2 were created" "Both instances exist. Check the run to see that the workflow was disabled."
+
+      - name: Notify the owner of the first instance
+        if: always() && steps.launch.outputs.result == 'partial'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/notify.sh "one of free-a1 and free-a2 was created" "One instance was created, the workflow keeps retrying the other. Check the run."
