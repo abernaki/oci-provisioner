@@ -17,7 +17,9 @@ SHAPE_CONFIG = '{"ocpus":1,"memoryInGBs":6}'  # two of these are the Always Free
 ATTEMPTS = 3  # launch requests per instance
 PAUSE = 30  # seconds after each refused request
 IMAGE = "ocid1.image.oc1.us-chicago-1.aaaaaaaaqzxgc5f4hbxsoi4mhogsodroy5wgnvxcpuwpt77gt4wl3a3x6m2q"
-SUBNET = "ocid1.subnet.oc1.us-chicago-1.aaaaaaaa4a6iqjv6wdsspaud4nnck42vhlgl2gkpx773sihln3xsk4e3p7ia"
+# subnet-oci-public: a public subnet (internet gateway, no inbound rules). The old private subnet refuses public IPs,
+# which made every launch fail at the VNIC step and the instance terminate about 50 seconds later.
+SUBNET = "ocid1.subnet.oc1.us-chicago-1.aaaaaaaam3sk3zkky3sgnuh6jrdpnnjfjkrrcqbpvmyiw7bqxwvrdcl63kxq"
 
 
 def run(args):
