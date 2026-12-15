@@ -2,7 +2,7 @@
 
 Each instance is pinned to one domain: the tenancy's compute quota allows A1 only there.
 Exit 0: launched, already exists, partly launched, or Oracle has no capacity / is rate limiting.
-Exit 1: any other error. This repository is public: raw CLI output is never printed.
+Exit 1: any other error, including an instance that is accepted and then terminated within about 2 minutes. This repository is public: raw CLI output is never printed.
 """
 import json
 import os
@@ -16,8 +16,13 @@ ADS = [ad for _, ad in VMS]
 SHAPE_CONFIG = '{"ocpus":1,"memoryInGBs":6}'  # two of these are the Always Free 2 OCPU / 12 GB
 ATTEMPTS = 3  # launch requests per instance
 PAUSE = 30  # seconds after each refused request
-IMAGE = "ocid1.image.oc1.us-chicago-1.aaaaaaaaqzxgc5f4hbxsoi4mhogsodroy5wgnvxcpuwpt77gt4wl3a3x6m2q"
-SUBNET = "ocid1.subnet.oc1.us-chicago-1.aaaaaaaa4a6iqjv6wdsspaud4nnck42vhlgl2gkpx773sihln3xsk4e3p7ia"
+# Canonical Ubuntu 26.04 aarch64 (2026.11.05), 46.6 GB boot volume by default
+IMAGE = "ocid1.image.oc1.us-chicago-1.aaaaaaaakdom2cqsv6psricdmv5pdaguihsdlzfmukuaue23t5tmqcqs2h7a"
+SETTLE_CHECKS = 6  # an accepted launch can still be torn down (the VNIC step fails after about 50 s): watch it
+SETTLE_PAUSE = 20
+# subnet-oci-public: a public subnet (internet gateway, no inbound rules). The old private subnet refuses public IPs,
+# which made every launch fail at the VNIC step and the instance terminate about 50 seconds later.
+SUBNET = "ocid1.subnet.oc1.us-chicago-1.aaaaaaaam3sk3zkky3sgnuh6jrdpnnjfjkrrcqbpvmyiw7bqxwvrdcl63kxq"
 
 
 def run(args):
@@ -51,6 +56,22 @@ def instance_exists(compartment, oci, name):
     return any(i["lifecycle-state"] not in ("TERMINATING", "TERMINATED") for i in data)
 
 
+def settle(oci, sleep, launched):
+    """An accepted launch is not a created instance: the platform can still tear it down. Watch each one for
+    SETTLE_CHECKS * SETTLE_PAUSE seconds and fail if any is terminated."""
+    for _ in range(SETTLE_CHECKS):
+        sleep(SETTLE_PAUSE)
+        for name, instance_id in launched:
+            code, out, err = oci(["compute", "instance", "get", "--instance-id", instance_id])
+            if code != 0:
+                raise SystemExit(f"Could not read {name}: {describe(err)[1]}")
+            state = json.loads(out)["data"]["lifecycle-state"]
+            if state in ("TERMINATING", "TERMINATED"):
+                raise SystemExit(f"{name} was accepted and then {state}; read the work request error in the Console")
+    for name, _ in launched:
+        print(f"{name} is still up after {SETTLE_CHECKS * SETTLE_PAUSE} s")
+
+
 def main(compartment, ssh_key_file, oci=run, sleep=time.sleep):
     """Return "exists" (both already there), "launched" (both there after this run), "partial" (this run
     launched one, the other is still missing) or "no-capacity"; exit non-zero on any other error."""
@@ -59,11 +80,12 @@ def main(compartment, ssh_key_file, oci=run, sleep=time.sleep):
         print("Both instances already exist, nothing to do")
         return "exists"
     created = 0
+    launched = []
     # rounds on the outside: a repeat request to the same domain 30 s later was answered 429
     for attempt in range(1, ATTEMPTS + 1):
         for name, ad in list(missing):
             print(f"Trying {name} in {ad} (attempt {attempt} of {ATTEMPTS})")
-            code, _, err = oci([
+            code, out, err = oci([
                 "--no-retry",
                 "compute", "instance", "launch",
                 "--availability-domain", ad,
@@ -80,7 +102,9 @@ def main(compartment, ssh_key_file, oci=run, sleep=time.sleep):
                 print(f"Launched {name} in {ad}")
                 missing.remove((name, ad))
                 created += 1
+                launched.append((name, json.loads(out)["data"]["id"]))
                 if not missing:
+                    settle(oci, sleep, launched)
                     return "launched"
                 continue
             retryable, summary = describe(err)
@@ -88,6 +112,8 @@ def main(compartment, ssh_key_file, oci=run, sleep=time.sleep):
                 raise SystemExit(f"Launch failed in {ad}: {summary}")
             print(f"Not launched: {summary}")
             sleep(PAUSE)
+    if created:
+        settle(oci, sleep, launched)
     return "partial" if created else "no-capacity"
 
 

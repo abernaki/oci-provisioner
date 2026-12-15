@@ -11,13 +11,15 @@ FULL = (1, "", "ServiceError:\n" + json.dumps(
 RUNNING = (0, json.dumps({"data": [{"lifecycle-state": "RUNNING"}]}), "")
 OK = (0, json.dumps({"data": {"id": OCID}}), "")
 NONE = (0, "", "")
+UP = (0, json.dumps({"data": {"lifecycle-state": "RUNNING"}}), "")
+GONE = (0, json.dumps({"data": {"lifecycle-state": "TERMINATED"}}), "")
 
 
 def service_error(status, code, message):
     return "ServiceError:\n" + json.dumps({"status": status, "code": code, "message": message})
 
 
-def fake(existing=(), launches=(), listing=None):
+def fake(existing=(), launches=(), listing=None, state=UP):
     """existing: display names that already have an instance; launches: queued launch results."""
     calls, queue = [], list(launches)
 
@@ -28,6 +30,8 @@ def fake(existing=(), launches=(), listing=None):
             if listing is not None:
                 return listing
             return RUNNING if args[args.index("--display-name") + 1] in existing else NONE
+        if verb == "get":
+            return state
         return queue.pop(0)
     return oci, calls
 
@@ -106,7 +110,25 @@ class LaunchTest(unittest.TestCase):
         result, out = go(oci)
         self.assertEqual(result, "launched")
         self.assertNotIn("secretpart", out)
-        self.assertEqual(calls, ["list", "list", "launch", "launch"])
+        self.assertEqual(calls[:4], ["list", "list", "launch", "launch"])
+        self.assertEqual(set(calls[4:]), {"get"})
+
+    def test_instance_accepted_then_terminated_is_a_failure(self):
+        oci, _ = fake(launches=[OK, OK], state=GONE)
+        with self.assertRaises(SystemExit) as e:
+            go(oci)
+        self.assertIn("TERMINATED", str(e.exception))
+
+    def test_launch_is_watched_for_two_minutes(self):
+        pauses = []
+        oci, _ = fake(launches=[OK, OK])
+        with contextlib.redirect_stdout(io.StringIO()):
+            launch.main(OCID, "key.pub", oci=oci, sleep=pauses.append)
+        self.assertEqual(sum(pauses), 120)
+
+    def test_the_image_is_ubuntu_2604_in_the_public_subnet(self):
+        self.assertIn("aaaaaaaakdom2cqsv6psricdmv5pdaguihsdlzfmukuaue23t5tmqcqs2h7a", launch.IMAGE)
+        self.assertIn("aaaaaaaam3sk3zkky3sgnuh6jrdpnnjfjkrrcqbpvmyiw7bqxwvrdcl63kxq", launch.SUBNET)
 
     def test_one_launched_and_the_other_still_missing_is_partial(self):
         oci, _ = fake(launches=[OK] + [FULL] * 5)
@@ -118,6 +140,8 @@ class LaunchTest(unittest.TestCase):
         def oci(args):
             if "list" in args:
                 return RUNNING if args[args.index("--display-name") + 1] == "free-a1" else NONE
+            if "get" in args:
+                return UP
             launched.append(args[args.index("--display-name") + 1])
             return OK
         result, _ = go(oci)
